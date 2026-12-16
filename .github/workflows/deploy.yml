@@ -1,0 +1,45 @@
+# After each merge to main: update staging, wait for approval, update production.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  staging:
+    name: Staging
+    permissions:
+      contents: read
+      deployments: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish.yml
+
+  # The `production` environment needs the owner's approval before this job
+  # starts. That setting lives in GitHub, so editing this file cannot skip it.
+  approve:
+    name: Approve production
+    needs: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    # Only the newest version waits. A newer merge cancels an older request.
+    concurrency:
+      group: production-approval
+      cancel-in-progress: true
+    steps:
+      - run: echo "Approved ${GITHUB_SHA:0:7} for production" >> "$GITHUB_STEP_SUMMARY"
+
+  production:
+    name: Production
+    needs: approve
+    permissions:
+      contents: read
+      deployments: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      production_sha: ${{ github.sha }}

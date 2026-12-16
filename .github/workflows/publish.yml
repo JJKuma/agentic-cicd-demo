@@ -1,0 +1,120 @@
+# Publishes the whole website. GitHub Pages replaces everything at once, so each
+# publish includes both parts:
+#   /           production: the last approved version
+#   /staging/   staging: the newest version on main
+name: Publish
+
+on:
+  workflow_call:
+    inputs:
+      production_sha:
+        description: 'Version that was just approved. Empty = keep the last approved one.'
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: read
+      pages: write
+      id-token: write # proves to GitHub Pages which workflow is publishing
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages # one publish at a time
+      cancel-in-progress: false
+    steps:
+      - name: Find the production version
+        id: prod
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED: ${{ inputs.production_sha }}
+        run: |
+          set -euo pipefail
+          sha="$APPROVED"
+          if [ -z "$sha" ]; then
+            # Newest approval that finished. Waiting or rejected ones do not count.
+            ids=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=100" --jq '.[] | "\(.id) \(.sha)"')
+            while read -r id candidate; do
+              [ -n "$id" ] || continue
+              state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')
+              if [ "$state" = success ]; then sha="$candidate"; break; fi
+            done <<< "$ids"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Production version: ${sha:-none yet}"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          path: staging
+          persist-credentials: false
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: steps.prod.outputs.sha != ''
+        with:
+          ref: ${{ steps.prod.outputs.sha }}
+          path: production
+          persist-credentials: false
+
+      - name: Put the website together
+        id: build
+        run: |
+          set -euo pipefail
+          mkdir _site
+          if [ -d production ]; then
+            cp -R production/site/. _site/
+            git -C production rev-parse HEAD > _site/version.txt
+          else
+            echo '<!doctype html><meta charset="utf-8"><title>Not released yet</title><p>Nothing has been released yet. See <a href="./staging/">staging</a>.</p>' > _site/index.html
+            echo none > _site/version.txt
+          fi
+          mkdir -p _site/staging
+          cp -R staging/site/. _site/staging/
+          git -C staging rev-parse HEAD > _site/staging/version.txt
+          echo "production=$(cat _site/version.txt)" >> "$GITHUB_OUTPUT"
+          echo "staging=$(cat _site/staging/version.txt)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: ${{ inputs.production_sha == '' && 'site-staging' || 'site-production' }}
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: ${{ inputs.production_sha == '' && 'site-staging' || 'site-production' }}
+
+      - name: Check the live site
+        env:
+          URL: ${{ steps.deploy.outputs.page_url }}
+          PRODUCTION: ${{ steps.build.outputs.production }}
+          STAGING: ${{ steps.build.outputs.staging }}
+        run: |
+          set -euo pipefail
+          URL="${URL%/}"
+          for attempt in $(seq 20); do
+            p=$(curl -fsS "$URL/version.txt?$GITHUB_RUN_ID-$attempt" || true)
+            s=$(curl -fsS "$URL/staging/version.txt?$GITHUB_RUN_ID-$attempt" || true)
+            if [ "$p" = "$PRODUCTION" ] && [ "$s" = "$STAGING" ]; then
+              curl -fsS "$URL/staging/" | grep -q 'id="add-form"'
+              {
+                echo "| Site | Version |"
+                echo "|---|---|"
+                echo "| [Staging]($URL/staging/) | ${s:0:7} |"
+                echo "| [Production]($URL/) | ${p:0:7} |"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Attempt $attempt: production='$p' staging='$s'"
+            sleep 10
+          done
+          echo "::error::the live site does not show the expected versions"
+          exit 1
