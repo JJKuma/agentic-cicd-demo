@@ -29,6 +29,7 @@ main {
   border-radius: 0.75rem;
 }
 
+#staging-note { margin: 0 0 0.75rem; font-weight: 600; color: var(--accent); }
 h1 { margin: 0; font-size: 1.75rem; line-height: 1.2; }
 #summary { margin: 0.25rem 0 1.5rem; color: var(--muted); }
 form label { font-weight: 600; }

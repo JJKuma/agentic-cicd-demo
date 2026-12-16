@@ -1,7 +1,9 @@
 // Connects the page to the rules in todo.js. Tasks are saved in this browser only.
 import { addTask, countLeft, deleteTask, parseSaved, toggleTask } from './todo.js';
 
-const KEY = 'agentic-cicd-demo.tasks';
+// Staging and production share one web address, so each path keeps its own tasks.
+const folder = new URL('.', location.href).pathname;
+const KEY = `agentic-cicd-demo.tasks:${folder}`;
 const form = document.querySelector('#add-form');
 const input = document.querySelector('#new-task');
 const message = document.querySelector('#message');
@@ -65,4 +67,5 @@ form.addEventListener('submit', (event) => {
   input.focus();
 });
 
+document.querySelector('#staging-note').hidden = !folder.endsWith('/staging/');
 render();
