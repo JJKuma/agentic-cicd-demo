@@ -48,6 +48,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
+          # Also review pull requests from Claude's bot. Copies of this repo are already skipped above.
+          allowed_bots: ${{ github.event.pull_request.user.login }}
           prompt: |
             Review the change in .review/change.diff. Read CLAUDE.md and the surrounding files for context.
 

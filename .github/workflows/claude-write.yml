@@ -1,0 +1,171 @@
+# The owner writes "@claude" in an issue, and Claude proposes the change as a
+# pull request. It cannot merge or deploy: the owner does both.
+#
+# There are two jobs for safety. The job that runs Claude cannot write to
+# GitHub, and the job that opens the pull request does not run Claude.
+name: Claude write
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  # Unrelated comments get a group of their own, so they never replace a waiting request.
+  group: claude-write-${{ github.event.issue.number }}-${{ github.actor == github.repository_owner && contains(github.event.comment.body || github.event.issue.body, '@claude') && 'request' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  write:
+    name: Write the change
+    # Only the owner can start this, and only on an issue the owner wrote,
+    # because anyone can open an issue or comment in a public repo.
+    if: >-
+      github.actor == github.repository_owner &&
+      github.event.issue.user.login == github.repository_owner &&
+      !github.event.issue.pull_request &&
+      contains(github.event.comment.body || github.event.issue.body, '@claude')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' # hides the Claude token from commands Claude runs
+    outputs:
+      result: ${{ steps.claude.outputs.structured_output }}
+      changed: ${{ steps.save.outputs.changed }}
+    steps:
+      - name: Check that the bot identity is set up
+        env:
+          CLIENT_ID: ${{ vars.CLAUDE_APP_CLIENT_ID }}
+        run: |
+          if [ -z "$CLIENT_ID" ]; then
+            echo "::error::The variable CLAUDE_APP_CLIENT_ID is missing."
+            exit 1
+          fi
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Save the request to a file for Claude
+        env:
+          TITLE: ${{ github.event.issue.title }}
+          BODY: ${{ github.event.issue.body }}
+          COMMENT: ${{ github.event.comment.body }}
+        run: |
+          mkdir .task
+          echo '/.task/' >> .git/info/exclude
+          {
+            printf '# %s\n\n%s\n' "$TITLE" "$BODY"
+            if [ -n "$COMMENT" ]; then printf '\n## Latest comment from the owner\n\n%s\n' "$COMMENT"; fi
+          } > .task/request.md
+
+      - name: Ask Claude to write the change
+        id: claude
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Do the task in .task/request.md. Read CLAUDE.md first and follow its rules.
+
+            You can change files in site/ and tests/, and README.md. Changes anywhere else are refused.
+            Run `npm test` exactly like that when you finish, and fix what fails.
+            Edit the files only. A later step opens the pull request for you.
+
+            If the request is unclear, or needs something you are not allowed to do,
+            change nothing and put your question in "question". Otherwise leave "question" empty.
+
+            The owner is new to programming, so use plain words:
+            - title: what the change does, under 60 characters
+            - summary: what you changed, how the owner can check it, and whether the tests passed
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 40
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(npm test)"
+            --disallowedTools "WebFetch,WebSearch"
+            --json-schema '{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"question":{"type":"string"}},"required":["title","summary","question"]}'
+
+      - name: Save the change
+        id: save
+        run: |
+          git add -A
+          git diff --cached --binary --no-ext-diff --no-renames HEAD > "$RUNNER_TEMP/change.patch"
+          if [ -s "$RUNNER_TEMP/change.patch" ]; then echo "changed=true"; else echo "changed=false"; fi >> "$GITHUB_OUTPUT"
+
+      - if: steps.save.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/change.patch
+          retention-days: 5
+
+  open-pr:
+    name: Open the pull request
+    needs: write
+    if: ${{ !cancelled() && needs.write.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # to answer in the issue
+    env:
+      REPO: ${{ github.repository }}
+      ISSUE: ${{ github.event.issue.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Stop if Claude's job failed
+        if: needs.write.result != 'success'
+        run: exit 1
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          persist-credentials: false
+
+      - if: needs.write.outputs.changed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/change
+
+      # A short-lived key for Claude's bot identity. Pull requests opened with
+      # the built-in GitHub token would not start the tests.
+      - name: Sign in as the bot
+        id: app
+        if: needs.write.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CLAUDE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CLAUDE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check the change and open the pull request
+        env:
+          RESULT: ${{ needs.write.outputs.result }}
+          PATCH: ${{ runner.temp }}/change/change.patch
+          BRANCH: claude/issue-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/open-claude-pr.sh
+
+      - name: Say so in the issue if something failed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reason="Something went wrong, so no pull request was opened."
+          if [ -s "$RUNNER_TEMP/reason" ]; then reason=$(cat "$RUNNER_TEMP/reason"); fi
+          gh issue comment "$ISSUE" --repo "$REPO" --body "$reason [See the log]($RUN_URL)."
